@@ -1,5 +1,6 @@
 package com.yupi.yupicturebackend.service.impl;
 
+import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.util.ObjUtil;
 import cn.hutool.core.util.StrUtil;
@@ -7,6 +8,8 @@ import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.yupi.yupicturebackend.api.aliyunai.model.CreateOutPaintingTaskRequest;
+import com.yupi.yupicturebackend.api.aliyunai.model.CreateOutPaintingTaskResponse;
 import com.yupi.yupicturebackend.exception.BusinessException;
 import com.yupi.yupicturebackend.exception.ErrorCode;
 import com.yupi.yupicturebackend.exception.ThrowUtils;
@@ -17,12 +20,7 @@ import com.yupi.yupicturebackend.manager.upload.PictureUploadTemplate;
 import com.yupi.yupicturebackend.manager.upload.UrlPictureUpload;
 import com.yupi.yupicturebackend.mapper.PictureMapper;
 import com.yupi.yupicturebackend.model.dto.file.UploadPictureResult;
-import com.yupi.yupicturebackend.model.dto.picture.PictureEditByBatchRequest;
-import com.yupi.yupicturebackend.model.dto.picture.PictureEditRequest;
-import com.yupi.yupicturebackend.model.dto.picture.PictureQueryRequest;
-import com.yupi.yupicturebackend.model.dto.picture.PictureReviewRequest;
-import com.yupi.yupicturebackend.model.dto.picture.PictureUploadByBatchRequest;
-import com.yupi.yupicturebackend.model.dto.picture.PictureUploadRequest;
+import com.yupi.yupicturebackend.model.dto.picture.*;
 import com.yupi.yupicturebackend.model.entity.Picture;
 import com.yupi.yupicturebackend.model.entity.Space;
 import com.yupi.yupicturebackend.model.entity.User;
@@ -30,9 +28,10 @@ import com.yupi.yupicturebackend.model.enums.PictureReviewStatusEnum;
 import com.yupi.yupicturebackend.model.vo.PictureVO;
 import com.yupi.yupicturebackend.model.vo.UserVO;
 import com.yupi.yupicturebackend.service.PictureService;
-import com.yupi.yupicturebackend.utils.ColorSimilarUtils;
 import com.yupi.yupicturebackend.service.SpaceService;
 import com.yupi.yupicturebackend.service.UserService;
+import com.yupi.yupicturebackend.api.aliyunai.AliYunAiApi;
+import com.yupi.yupicturebackend.utils.ColorSimilarUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
@@ -47,14 +46,10 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.annotation.Resource;
 import javax.servlet.http.HttpServletRequest;
-import java.awt.Color;
+import java.awt.*;
 import java.io.IOException;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.Date;
+import java.util.*;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -66,6 +61,10 @@ import java.util.stream.Collectors;
 @Service
 public class PictureServiceImpl extends ServiceImpl<PictureMapper, Picture>
         implements PictureService {
+    private static final int AI_OUT_PAINTING_MIN_SIDE = 512;
+    private static final int AI_OUT_PAINTING_MAX_SIDE = 4096;
+    private static final long AI_OUT_PAINTING_MAX_SIZE = 10 * 1024 * 1024L;
+
     @Resource
     private FileManager fileManager;
     @Resource
@@ -82,6 +81,8 @@ public class PictureServiceImpl extends ServiceImpl<PictureMapper, Picture>
     private SpaceService spaceService;
     @Resource
     private TransactionTemplate transactionTemplate;
+    @Resource
+    private AliYunAiApi aliyunAiApi;
 
     /**
      * 上传图片
@@ -713,5 +714,51 @@ public class PictureServiceImpl extends ServiceImpl<PictureMapper, Picture>
         }
     }
 
+    /*
+     * 创建图片扩图
+    * */
+    @Override
+    public CreateOutPaintingTaskResponse createPictureOutPaintingTask(CreatePictureOutPaintingTaskRequest createPictureOutPaintingTaskRequest, User loginUser) {
+        // 获取图片信息
+        Long pictureId = createPictureOutPaintingTaskRequest.getPictureId();
+        Picture picture = Optional.ofNullable(this.getById(pictureId))
+                .orElseThrow(() -> new BusinessException(ErrorCode.NOT_FOUND_ERROR));
+        // 权限校验
+        checkPictureAuth(loginUser, picture);
+        validateOutPaintingPicture(picture);
+        // 构造请求参数
+        CreateOutPaintingTaskRequest taskRequest = new CreateOutPaintingTaskRequest();
+        CreateOutPaintingTaskRequest.Input input = new CreateOutPaintingTaskRequest.Input();
+        input.setImageUrl(picture.getUrl());
+        taskRequest.setInput(input);
+        BeanUtil.copyProperties(createPictureOutPaintingTaskRequest, taskRequest);
+        // 创建任务
+        return aliyunAiApi.createOutPaintingTask(taskRequest);
+    }
+
+    private void validateOutPaintingPicture(Picture picture) {
+        Integer width = picture.getPicWidth();
+        Integer height = picture.getPicHeight();
+        Long size = picture.getPicSize();
+        String format = picture.getPicFormat();
+        ThrowUtils.throwIf(width == null || height == null || width <= 0 || height <= 0,
+                ErrorCode.PARAMS_ERROR, "图片尺寸信息缺失，无法进行 AI 扩图");
+        ThrowUtils.throwIf(size != null && size > AI_OUT_PAINTING_MAX_SIZE,
+                ErrorCode.PARAMS_ERROR, "AI 扩图仅支持 10MB 以内的图片");
+        int minSide = Math.min(width, height);
+        int maxSide = Math.max(width, height);
+        ThrowUtils.throwIf(minSide < AI_OUT_PAINTING_MIN_SIDE || maxSide > AI_OUT_PAINTING_MAX_SIDE,
+                ErrorCode.PARAMS_ERROR,
+                String.format("AI 扩图仅支持单边尺寸在 %d ~ %d 像素之间的图片，当前图片为 %d x %d",
+                        AI_OUT_PAINTING_MIN_SIDE, AI_OUT_PAINTING_MAX_SIDE, width, height));
+        if (StrUtil.isNotBlank(format)) {
+            String lowerFormat = format.toLowerCase();
+            ThrowUtils.throwIf(!Arrays.asList("jpg", "jpeg", "png", "webp", "heif").contains(lowerFormat),
+                    ErrorCode.PARAMS_ERROR, "AI 扩图仅支持 jpg、png、webp、heif 格式图片");
+        }
+    }
+
+
 }
+
 
